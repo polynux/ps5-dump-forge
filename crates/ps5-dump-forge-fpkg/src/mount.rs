@@ -16,7 +16,7 @@ const DECODED_CACHE: usize = 4;
 // ponytail: ~5.4 M ublocks when files are few (~1.4 TB of mount at 256 KiB blocks, each block
 // counted once as a ublock and once as a record; ~0.9 TB for a 128 KiB build, two records per
 // ublock), fewer with many small files
-pub(crate) const MAX_OPEN: u64 = 384 << 20;
+pub(crate) const MAX_OPEN: u64 = 1 << 30;
 const COMP_KRAKEN: u64 = 2;
 
 /// A 100 GB mount is ~400 K of them.
