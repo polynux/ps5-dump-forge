@@ -3,7 +3,7 @@
 
 mod common;
 
-use common::{BIG, build};
+use common::{BIG, build, patch_of};
 use ps5_dump_forge_fpkg::FpkgSource;
 use ps5upload_fpkg::BLOCK;
 use ps5upload_fpkg::source::SourceTree;
@@ -12,39 +12,6 @@ const B: usize = BLOCK as usize;
 
 fn le64(b: &[u8], at: usize) -> u64 {
     u64::from_le_bytes(b[at..at + 8].try_into().unwrap())
-}
-
-/// `pkg` as a patch carrying every outer block but `omit`.
-fn patch_of(pkg: &[u8], omit: &[usize]) -> Vec<u8> {
-    let (pfs_offset, pfs_size, cnt_offset) = (
-        le64(pkg, 0x10) as usize,
-        le64(pkg, 0x18) as usize,
-        le64(pkg, 0x58) as usize,
-    );
-    let cnt_end = if cnt_offset < pfs_offset {
-        pfs_offset
-    } else {
-        pkg.len()
-    };
-    let mut out = vec![0u8; B];
-    out.extend_from_slice(&pkg[..B]);
-    for i in (0..pfs_size / B).filter(|i| !omit.contains(i)) {
-        out.extend_from_slice(&pkg[pfs_offset + i * B..pfs_offset + (i + 1) * B]);
-    }
-    let cnt_at = out.len();
-    out.extend_from_slice(&pkg[cnt_offset..cnt_end]);
-    let len = out.len() as u64;
-    out[..4].copy_from_slice(b"\x7FLIH");
-    for (at, v) in [
-        (0x18, len),
-        (0x20, BLOCK),
-        (0x28, BLOCK),
-        (0x30, cnt_at as u64),
-        (0x38, (cnt_end - cnt_offset) as u64),
-    ] {
-        out[at..at + 8].copy_from_slice(&v.to_le_bytes());
-    }
-    out
 }
 
 #[test]

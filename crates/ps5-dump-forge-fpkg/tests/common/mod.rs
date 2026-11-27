@@ -247,3 +247,38 @@ pub fn imagedigs_at(pkg: &[u8]) -> usize {
     let e = cnt.entry(ps5upload_fpkg::cnt::ids::IMAGE_DIGESTS).unwrap();
     cnt_offset + e.offset as usize
 }
+
+/// `pkg` as a `\x7FLIH` patch carrying every outer block except `omit`.
+pub fn patch_of(pkg: &[u8], omit: &[usize]) -> Vec<u8> {
+    let le64 = |at: usize| u64::from_le_bytes(pkg[at..at + 8].try_into().unwrap());
+    let b = ps5upload_fpkg::BLOCK as usize;
+    let (pfs_offset, pfs_size, cnt_offset) = (
+        le64(0x10) as usize,
+        le64(0x18) as usize,
+        le64(0x58) as usize,
+    );
+    let cnt_end = if cnt_offset < pfs_offset {
+        pfs_offset
+    } else {
+        pkg.len()
+    };
+    let mut out = vec![0u8; b];
+    out.extend_from_slice(&pkg[..b]);
+    for i in (0..pfs_size / b).filter(|i| !omit.contains(i)) {
+        out.extend_from_slice(&pkg[pfs_offset + i * b..pfs_offset + (i + 1) * b]);
+    }
+    let cnt_at = out.len();
+    out.extend_from_slice(&pkg[cnt_offset..cnt_end]);
+    let len = out.len() as u64;
+    out[..4].copy_from_slice(b"\x7FLIH");
+    for (at, v) in [
+        (0x18, len),
+        (0x20, ps5upload_fpkg::BLOCK),
+        (0x28, ps5upload_fpkg::BLOCK),
+        (0x30, cnt_at as u64),
+        (0x38, (cnt_end - cnt_offset) as u64),
+    ] {
+        out[at..at + 8].copy_from_slice(&v.to_le_bytes());
+    }
+    out
+}
