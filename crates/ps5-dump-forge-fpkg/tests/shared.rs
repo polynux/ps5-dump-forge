@@ -132,8 +132,9 @@ fn concurrent_reads_match_fpkg_source_patch() {
     let pkg = built.package();
     let (_, omit) = big_raw_location(&pkg, built.bytes(BIG));
 
-    // Partial patch (omitting a block of BIG): exercises ViewAt over outer blocks (>64 KiB
-    // eboot.bin) and container entries (sce_sys/*) while excluding incomplete files.
+    // Partial patch omitting the outer block that holds the start of BIG: every file with bytes
+    // in that block is left out, the small image files after it and the container entries
+    // (sce_sys/*) are still carried and read through ViewAt.
     let partial_path = built.path.with_extension("partial.patch.pkg");
     std::fs::write(&partial_path, patch_of(&pkg, &[omit])).unwrap();
     let partial = SharedFpkg::open(&partial_path, None).unwrap();
@@ -144,6 +145,12 @@ fn concurrent_reads_match_fpkg_source_patch() {
             .files()
             .iter()
             .any(|f| f.path == "sce_sys/icon0.png")
+    );
+    assert!(
+        partial
+            .files()
+            .iter()
+            .any(|f| f.path == "data/nested/deep/leaf.txt")
     );
     drop(partial);
     check_concurrent_matches(&partial_path, None, false);
@@ -163,6 +170,13 @@ fn concurrent_reads_match_fpkg_source_flat() {
     check_concurrent_matches(&built.path, None, false);
 
     let shared = SharedFpkg::open(&built.path, None).unwrap();
+    let want = built.bytes(BIG);
+    let mut whole = vec![0u8; want.len()];
+    assert_eq!(shared.read_at(BIG, 0, &mut whole).unwrap(), want.len());
+    assert_eq!(
+        whole, want,
+        "one read of every unchecked block of BIG, longer than a run"
+    );
     assert_eq!(shared.block_count(), 0);
     assert_eq!(shared.block_at(BIG, 0).unwrap(), None);
     let err = shared
@@ -230,9 +244,19 @@ fn verified_outer_blocks_are_not_rehashed() {
         f.flush().unwrap();
     }
 
-    let mut again = vec![0u8; want.len()];
-    assert_eq!(shared.read_at(BIG, 0, &mut again).unwrap(), want.len());
+    // On another thread: its digest window is empty, so only the verified bitmap can skip the
+    // now-corrupt digest.
+    let again = std::thread::scope(|s| {
+        s.spawn(|| {
+            let mut again = vec![0u8; want.len()];
+            assert_eq!(shared.read_at(BIG, 0, &mut again).unwrap(), want.len());
+            again
+        })
+        .join()
+        .unwrap()
+    });
     assert_eq!(again, want);
+    let mut again = vec![0u8; want.len()];
 
     // A fresh open reads BIG's corrupt imagedigs entry and fails.
     let fresh = SharedFpkg::open(&built.path, None).unwrap();
