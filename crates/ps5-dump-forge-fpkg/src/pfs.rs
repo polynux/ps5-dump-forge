@@ -607,9 +607,14 @@ impl Outer {
     }
 }
 
+static NEXT_OUTER_ID: AtomicU64 = AtomicU64::new(1);
+
 struct OuterScratch {
     raw: Vec<u8>,
     pt: Vec<u8>,
+    digest_owner: u64,
+    digest_first: u64,
+    digests: Vec<u8>,
 }
 
 thread_local! {
@@ -617,12 +622,16 @@ thread_local! {
         RefCell::new(OuterScratch {
             raw: Vec::new(),
             pt: Vec::new(),
+            digest_owner: 0,
+            digest_first: 0,
+            digests: Vec::new(),
         })
     };
 }
 
 /// Concurrent (`Send + Sync`) outer image reader using positional I/O and a verified-block bitmap.
 pub(crate) struct SharedOuter {
+    id: u64,
     pub pkg: PkgAt,
     pfs_offset: u64,
     pub blocks: u64,
@@ -635,6 +644,7 @@ pub(crate) struct SharedOuter {
 impl SharedOuter {
     pub fn from_outer(outer: Outer, pkg: PkgAt) -> Self {
         Self {
+            id: NEXT_OUTER_ID.fetch_add(1, Ordering::Relaxed),
             pkg,
             pfs_offset: outer.pfs_offset,
             blocks: outer.blocks,
@@ -645,9 +655,20 @@ impl SharedOuter {
         }
     }
 
-    fn digest(&self, index: u64) -> Result<[u8; 32]> {
-        let mut want = [0u8; 32];
-        self.pkg.read_at(self.digests_at + index * 32, &mut want)?;
+    fn digest_in(&self, s: &mut OuterScratch, index: u64) -> Result<[u8; 32]> {
+        let held = s.digests.len() as u64 / 32;
+        if s.digest_owner != self.id || index < s.digest_first || index - s.digest_first >= held {
+            let first = index - index % DIGEST_WINDOW;
+            let count = DIGEST_WINDOW.min(self.blocks - first);
+            s.digest_owner = 0;
+            s.digests.resize((count * 32) as usize, 0);
+            self.pkg
+                .read_at(self.digests_at + first * 32, &mut s.digests)?;
+            s.digest_owner = self.id;
+            s.digest_first = first;
+        }
+        let at = ((index - s.digest_first) * 32) as usize;
+        let mut want: [u8; 32] = s.digests[at..at + 32].try_into().expect("32 bytes");
         want.reverse();
         Ok(want)
     }
@@ -712,50 +733,77 @@ impl SharedOuter {
                 done += run_bytes;
                 continue;
             }
-            let n = (BLOCK as usize - within).min(buf.len() - done);
-            let want = self.digest(blk)?;
+            let mut run_blocks = 1usize;
+            let mut run_bytes = (BLOCK as usize - within).min(buf.len() - done);
+            while done + run_bytes < buf.len() && run_blocks < RUN_BLOCKS {
+                let next_blk = u64::from(file.map[map_idx + run_blocks]);
+                let next_plain = self.xts.is_none() || next_blk == self.sb_index;
+                if next_blk != blk + run_blocks as u64
+                    || next_blk >= self.blocks
+                    || (next_plain && self.verified.is_verified(next_blk))
+                {
+                    break;
+                }
+                run_bytes += (BLOCK as usize).min(buf.len() - done - run_bytes);
+                run_blocks += 1;
+            }
             OUTER_SCRATCH.with(|cell| -> Result<()> {
                 let mut s = cell.borrow_mut();
-                if s.raw.len() != BLOCK as usize {
-                    s.raw.resize(BLOCK as usize, 0);
-                }
+                s.raw.resize(run_blocks * BLOCK as usize, 0);
                 self.pkg
                     .read_at(self.pfs_offset + blk * BLOCK, &mut s.raw)?;
-                if plain_block {
-                    if sha3(&s.raw) != want {
-                        return Err(err(
-                            CORRUPT,
-                            format!("outer block {blk} does not match its imagedigs entry"),
-                        ));
+                let mut out_pos = done;
+                for k in 0..run_blocks {
+                    let cur_blk = blk + k as u64;
+                    let want = self.digest_in(&mut s, cur_blk)?;
+                    let from = if k == 0 { within } else { 0 };
+                    let n = (BLOCK as usize - from).min(buf.len() - out_pos);
+                    let cur_plain = self.xts.is_none() || cur_blk == self.sb_index;
+                    let raw_start = k * BLOCK as usize;
+                    let raw_end = raw_start + BLOCK as usize;
+                    if cur_plain {
+                        if sha3(&s.raw[raw_start..raw_end]) != want {
+                            return Err(err(
+                                CORRUPT,
+                                format!("outer block {cur_blk} does not match its imagedigs entry"),
+                            ));
+                        }
+                        self.verified.mark_verified(cur_blk);
+                        buf[out_pos..out_pos + n]
+                            .copy_from_slice(&s.raw[raw_start + from..raw_start + from + n]);
+                    } else {
+                        let xts = self.xts.as_ref().expect("native xts");
+                        let OuterScratch { raw, pt, .. } = &mut *s;
+                        if pt.len() != BLOCK as usize {
+                            pt.resize(BLOCK as usize, 0);
+                        }
+                        let (first, second) = if cur_blk < self.sb_index {
+                            (cur_blk, SIGNED_SECTOR_FLAG | cur_blk)
+                        } else {
+                            (SIGNED_SECTOR_FLAG | cur_blk, cur_blk)
+                        };
+                        let mut matched = false;
+                        for sector in [first, second] {
+                            pt.copy_from_slice(&raw[raw_start..raw_end]);
+                            xts.decrypt(sector, pt);
+                            if sha3(pt) == want {
+                                buf[out_pos..out_pos + n].copy_from_slice(&pt[from..from + n]);
+                                matched = true;
+                                break;
+                            }
+                        }
+                        if !matched {
+                            return Err(err(
+                                CORRUPT,
+                                format!("outer block {cur_blk} does not match its imagedigs entry"),
+                            ));
+                        }
                     }
-                    self.verified.mark_verified(blk);
-                    buf[done..done + n].copy_from_slice(&s.raw[within..within + n]);
-                    return Ok(());
+                    out_pos += n;
                 }
-                let xts = self.xts.as_ref().expect("native xts");
-                let OuterScratch { raw, pt } = &mut *s;
-                if pt.len() != BLOCK as usize {
-                    pt.resize(BLOCK as usize, 0);
-                }
-                let (first, second) = if blk < self.sb_index {
-                    (blk, SIGNED_SECTOR_FLAG | blk)
-                } else {
-                    (SIGNED_SECTOR_FLAG | blk, blk)
-                };
-                for sector in [first, second] {
-                    pt.copy_from_slice(raw);
-                    xts.decrypt(sector, pt);
-                    if sha3(pt) == want {
-                        buf[done..done + n].copy_from_slice(&pt[within..within + n]);
-                        return Ok(());
-                    }
-                }
-                Err(err(
-                    CORRUPT,
-                    format!("outer block {blk} does not match its imagedigs entry"),
-                ))
+                Ok(())
             })?;
-            done += n;
+            done += run_bytes;
         }
         Ok(())
     }
