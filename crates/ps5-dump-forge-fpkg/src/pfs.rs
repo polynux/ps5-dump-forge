@@ -2,7 +2,10 @@
 //! PFS's 64 KiB blocks (decrypted when native, checked against `imagedigs`). Unlike the vendored
 //! `cnt::read`/`outer::open`, every count and offset is checked before anything is allocated.
 
-use std::io::SeekFrom;
+use std::cell::RefCell;
+use std::io::{self, Read, Seek, SeekFrom};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use ps5upload_fpkg::crypto::sha3;
 use ps5upload_fpkg::outer::{Dinode, PER_INDIRECT};
@@ -68,6 +71,163 @@ impl Pkg {
         self.file.seek(SeekFrom::Start(off))?;
         self.file.read_exact(buf)?;
         Ok(())
+    }
+}
+
+/// Positional, lock-free reads over a package backing store.
+pub(crate) trait ReadAt: Send + Sync {
+    fn read_exact_at(&self, off: u64, buf: &mut [u8]) -> io::Result<()>;
+}
+
+impl ReadAt for std::fs::File {
+    #[cfg(unix)]
+    fn read_exact_at(&self, off: u64, buf: &mut [u8]) -> io::Result<()> {
+        std::os::unix::fs::FileExt::read_exact_at(self, buf, off)
+    }
+
+    #[cfg(windows)]
+    fn read_exact_at(&self, off: u64, mut buf: &mut [u8]) -> io::Result<()> {
+        let mut at = off;
+        while !buf.is_empty() {
+            let n = std::os::windows::fs::FileExt::seek_read(self, buf, at)?;
+            if n == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "failed to fill whole buffer",
+                ));
+            }
+            at += n as u64;
+            buf = &mut buf[n..];
+        }
+        Ok(())
+    }
+}
+
+impl ReadAt for Vec<u8> {
+    fn read_exact_at(&self, off: u64, buf: &mut [u8]) -> io::Result<()> {
+        let Some(end) = off.checked_add(buf.len() as u64) else {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "offset overflow",
+            ));
+        };
+        let (Ok(start), Ok(end)) = (usize::try_from(off), usize::try_from(end)) else {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "offset out of range",
+            ));
+        };
+        let Some(src) = self.get(start..end) else {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "failed to fill whole buffer",
+            ));
+        };
+        buf.copy_from_slice(src);
+        Ok(())
+    }
+}
+
+/// Shared positional package handle; every read is checked against its length first.
+#[derive(Clone)]
+pub(crate) struct PkgAt {
+    file: Arc<dyn ReadAt>,
+    pub len: u64,
+}
+
+impl PkgAt {
+    pub fn new(file: Arc<dyn ReadAt>, len: u64) -> Self {
+        Self { file, len }
+    }
+
+    pub fn read_at(&self, off: u64, buf: &mut [u8]) -> Result<()> {
+        let fits = off
+            .checked_add(buf.len() as u64)
+            .is_some_and(|end| end <= self.len);
+        if !fits {
+            return Err(err(
+                CORRUPT,
+                format!(
+                    "a read of {} bytes at {off:#x} runs past the package's end {:#x} (truncated?)",
+                    buf.len(),
+                    self.len
+                ),
+            ));
+        }
+        self.file.read_exact_at(off, buf)?;
+        Ok(())
+    }
+}
+
+/// `Read + Seek` cursor over a [`PkgAt`], used once during open.
+pub(crate) struct CursorAt {
+    pkg: PkgAt,
+    pos: u64,
+}
+
+impl CursorAt {
+    pub fn new(pkg: PkgAt) -> Self {
+        Self { pkg, pos: 0 }
+    }
+}
+
+impl Read for CursorAt {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.pos >= self.pkg.len || buf.is_empty() {
+            return Ok(0);
+        }
+        let n = (self.pkg.len - self.pos).min(buf.len() as u64) as usize;
+        self.pkg.file.read_exact_at(self.pos, &mut buf[..n])?;
+        self.pos += n as u64;
+        Ok(n)
+    }
+}
+
+impl Seek for CursorAt {
+    fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+        let pos = match to {
+            SeekFrom::Start(p) => Some(p),
+            SeekFrom::End(d) => self.pkg.len.checked_add_signed(d),
+            SeekFrom::Current(d) => self.pos.checked_add_signed(d),
+        };
+        self.pos = pos.ok_or_else(|| io::Error::other("seek out of range"))?;
+        Ok(self.pos)
+    }
+}
+
+/// Bitmap of outer blocks whose SHA3 digest already matched `imagedigs`.
+pub(crate) struct VerifiedBlocks {
+    bits: Box<[AtomicU64]>,
+    count: u64,
+}
+
+impl VerifiedBlocks {
+    pub fn new(count: u64) -> Self {
+        let words = (count as usize).div_ceil(64);
+        let bits = (0..words).map(|_| AtomicU64::new(0)).collect();
+        Self { bits, count }
+    }
+
+    pub fn is_verified(&self, index: u64) -> bool {
+        if index >= self.count {
+            return false;
+        }
+        let idx = index as usize;
+        self.bits[idx >> 6].load(Ordering::Relaxed) & (1u64 << (idx & 63)) != 0
+    }
+
+    pub fn mark_verified(&self, index: u64) {
+        if index >= self.count {
+            return;
+        }
+        let idx = index as usize;
+        self.bits[idx >> 6].fetch_or(1u64 << (idx & 63), Ordering::Relaxed);
+    }
+
+    pub fn clear(&self) {
+        for word in &self.bits {
+            word.store(0, Ordering::Relaxed);
+        }
     }
 }
 
@@ -289,6 +449,7 @@ pub(crate) struct Outer {
     next: usize,
     /// (first block, its window of `imagedigs`).
     digests: (u64, Vec<u8>),
+    verified: VerifiedBlocks,
 }
 
 /// Digests read at once (64 KiB): a far 32-byte read per block breaks a disk's read-ahead (issue #71).
@@ -308,18 +469,19 @@ impl Outer {
             cache: Vec::with_capacity(OUTER_CACHE),
             next: 0,
             digests: (0, Vec::new()),
+            verified: VerifiedBlocks::new(h.outer_blocks),
         }
     }
 
     pub fn set_xts(&mut self, xts: Option<Xts>) {
         self.xts = xts;
         self.cache.clear();
+        self.verified.clear();
     }
 
-    // ponytail: one SHA3 per 64 KiB read (and a 32-byte imagedigs read beside it), so a damaged
-    // block is an error rather than wrong bytes; drop it for plaintext if throughput ever matters
     /// Block `index`'s plaintext, `None` when no reading matches its digest (wrong key, damage).
     /// A native block tries both sector numberings: Sony signs some blocks before the superblock.
+    /// Plaintext blocks that already passed `imagedigs` are not hashed again.
     pub fn try_load(&mut self, index: u64) -> Result<Option<Vec<u8>>> {
         if index >= self.blocks {
             return Err(err(
@@ -330,14 +492,19 @@ impl Outer {
                 ),
             ));
         }
+        let plain_block = self.xts.is_none() || index == self.sb_index;
+        if plain_block && self.verified.is_verified(index) {
+            let mut raw = vec![0u8; BLOCK as usize];
+            self.pkg
+                .read_at(self.pfs_offset + index * BLOCK, &mut raw)?;
+            return Ok(Some(raw));
+        }
         let (raw, want) = self.load_raw(index)?;
-        Ok(plaintext(
-            self.xts.as_ref(),
-            self.sb_index,
-            index,
-            raw,
-            &want,
-        ))
+        let out = plaintext(self.xts.as_ref(), self.sb_index, index, raw, &want);
+        if plain_block && out.is_some() {
+            self.verified.mark_verified(index);
+        }
+        Ok(out)
     }
 
     fn load_raw(&mut self, index: u64) -> Result<(Vec<u8>, [u8; 32])> {
@@ -386,18 +553,32 @@ impl Outer {
             self.pkg
                 .read_at(self.pfs_offset + indices[k] * BLOCK, &mut run)?;
             for (raw, &index) in run.chunks(BLOCK as usize).zip(&indices[k..j]) {
-                loaded.push((index, raw.to_vec(), self.digest(index)?));
+                let plain_block = self.xts.is_none() || index == self.sb_index;
+                let want = if plain_block && self.verified.is_verified(index) {
+                    None
+                } else {
+                    Some(self.digest(index)?)
+                };
+                loaded.push((index, raw.to_vec(), want));
             }
             k = j;
         }
-        let (xts, sb_index) = (self.xts.as_ref(), self.sb_index);
+        let (xts, sb_index, verified) = (self.xts.as_ref(), self.sb_index, &self.verified);
         crate::par_map(loaded, |(index, raw, want)| {
-            plaintext(xts, sb_index, index, raw, &want).ok_or_else(|| {
+            let Some(want) = want else {
+                return Ok(raw);
+            };
+            let plain_block = xts.is_none() || index == sb_index;
+            let out = plaintext(xts, sb_index, index, raw, &want).ok_or_else(|| {
                 err(
                     CORRUPT,
                     format!("outer block {index} does not match its imagedigs entry"),
                 )
-            })
+            })?;
+            if plain_block {
+                verified.mark_verified(index);
+            }
+            Ok(out)
         })
         .into_iter()
         .collect()
@@ -423,6 +604,160 @@ impl Outer {
             slot
         };
         Ok(&self.cache[slot].1)
+    }
+}
+
+struct OuterScratch {
+    raw: Vec<u8>,
+    pt: Vec<u8>,
+}
+
+thread_local! {
+    static OUTER_SCRATCH: RefCell<OuterScratch> = const {
+        RefCell::new(OuterScratch {
+            raw: Vec::new(),
+            pt: Vec::new(),
+        })
+    };
+}
+
+/// Concurrent (`Send + Sync`) outer image reader using positional I/O and a verified-block bitmap.
+pub(crate) struct SharedOuter {
+    pub pkg: PkgAt,
+    pfs_offset: u64,
+    pub blocks: u64,
+    sb_index: u64,
+    digests_at: u64,
+    xts: Option<Xts>,
+    verified: VerifiedBlocks,
+}
+
+impl SharedOuter {
+    pub fn from_outer(outer: Outer, pkg: PkgAt) -> Self {
+        Self {
+            pkg,
+            pfs_offset: outer.pfs_offset,
+            blocks: outer.blocks,
+            sb_index: outer.sb_index,
+            digests_at: outer.digests_at,
+            xts: outer.xts,
+            verified: outer.verified,
+        }
+    }
+
+    fn digest(&self, index: u64) -> Result<[u8; 32]> {
+        let mut want = [0u8; 32];
+        self.pkg.read_at(self.digests_at + index * 32, &mut want)?;
+        want.reverse();
+        Ok(want)
+    }
+
+    /// Read `buf.len()` bytes at `off` from `file`. Plaintext blocks are verified against
+    /// `imagedigs` at most once per open; contiguous already-verified blocks are read directly.
+    pub fn read_file(&self, file: &OuterFile, off: u64, buf: &mut [u8]) -> Result<()> {
+        if off
+            .checked_add(buf.len() as u64)
+            .is_none_or(|end| end > file.size)
+        {
+            return Err(err(
+                CORRUPT,
+                format!(
+                    "a read of {} bytes at {off:#x} runs past an outer file of {:#x} bytes",
+                    buf.len(),
+                    file.size
+                ),
+            ));
+        }
+        if buf.is_empty() {
+            return Ok(());
+        }
+        let mut done = 0usize;
+        while done < buf.len() {
+            let at = off + done as u64;
+            let map_idx = (at / BLOCK) as usize;
+            let blk = u64::from(file.map[map_idx]);
+            if blk >= self.blocks {
+                return Err(err(
+                    CORRUPT,
+                    format!(
+                        "outer block {blk} is past the image's {} blocks",
+                        self.blocks
+                    ),
+                ));
+            }
+            let within = (at % BLOCK) as usize;
+            let plain_block = self.xts.is_none() || blk == self.sb_index;
+            if plain_block && self.verified.is_verified(blk) {
+                let mut run_bytes = (BLOCK as usize - within).min(buf.len() - done);
+                let mut next_map = map_idx + 1;
+                let mut prev_blk = blk;
+                while done + run_bytes < buf.len() {
+                    let next_blk = u64::from(file.map[next_map]);
+                    let next_plain = self.xts.is_none() || next_blk == self.sb_index;
+                    if next_blk != prev_blk + 1
+                        || !next_plain
+                        || !self.verified.is_verified(next_blk)
+                    {
+                        break;
+                    }
+                    let add = (BLOCK as usize).min(buf.len() - done - run_bytes);
+                    run_bytes += add;
+                    prev_blk = next_blk;
+                    next_map += 1;
+                }
+                self.pkg.read_at(
+                    self.pfs_offset + blk * BLOCK + within as u64,
+                    &mut buf[done..done + run_bytes],
+                )?;
+                done += run_bytes;
+                continue;
+            }
+            let n = (BLOCK as usize - within).min(buf.len() - done);
+            let want = self.digest(blk)?;
+            OUTER_SCRATCH.with(|cell| -> Result<()> {
+                let mut s = cell.borrow_mut();
+                if s.raw.len() != BLOCK as usize {
+                    s.raw.resize(BLOCK as usize, 0);
+                }
+                self.pkg
+                    .read_at(self.pfs_offset + blk * BLOCK, &mut s.raw)?;
+                if plain_block {
+                    if sha3(&s.raw) != want {
+                        return Err(err(
+                            CORRUPT,
+                            format!("outer block {blk} does not match its imagedigs entry"),
+                        ));
+                    }
+                    self.verified.mark_verified(blk);
+                    buf[done..done + n].copy_from_slice(&s.raw[within..within + n]);
+                    return Ok(());
+                }
+                let xts = self.xts.as_ref().expect("native xts");
+                let OuterScratch { raw, pt } = &mut *s;
+                if pt.len() != BLOCK as usize {
+                    pt.resize(BLOCK as usize, 0);
+                }
+                let (first, second) = if blk < self.sb_index {
+                    (blk, SIGNED_SECTOR_FLAG | blk)
+                } else {
+                    (SIGNED_SECTOR_FLAG | blk, blk)
+                };
+                for sector in [first, second] {
+                    pt.copy_from_slice(raw);
+                    xts.decrypt(sector, pt);
+                    if sha3(pt) == want {
+                        buf[done..done + n].copy_from_slice(&pt[within..within + n]);
+                        return Ok(());
+                    }
+                }
+                Err(err(
+                    CORRUPT,
+                    format!("outer block {blk} does not match its imagedigs entry"),
+                ))
+            })?;
+            done += n;
+        }
+        Ok(())
     }
 }
 

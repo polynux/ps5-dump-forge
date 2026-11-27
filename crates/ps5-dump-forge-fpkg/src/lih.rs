@@ -15,7 +15,7 @@ use std::io::{self, Read, Seek, SeekFrom};
 use ps5upload_fpkg::crypto::sha3;
 use ps5upload_fpkg::{BLOCK, ReadSeek, Result};
 
-use crate::pfs::{Pkg, le64};
+use crate::pfs::{Pkg, PkgAt, ReadAt, le64};
 use crate::{CORRUPT, IN_BASE, err};
 
 pub(crate) const MAGIC: &[u8; 4] = b"\x7FLIH";
@@ -34,9 +34,8 @@ pub(crate) struct Facts {
     pub outer_blocks: u64,
 }
 
-/// The patched package, as bytes: FIH at 0, the outer image at `pfs_offset`, CNT at `cnt_offset`.
-pub(crate) struct View {
-    pkg: Pkg,
+/// The patched package's address map: FIH at 0, the outer image at `pfs_offset`, CNT at `cnt_offset`.
+pub(crate) struct ViewMap {
     /// Offsets in the patch: `fih_at`, `cnt_at`.
     fih_at: u64,
     pfs_offset: u64,
@@ -47,7 +46,19 @@ pub(crate) struct View {
     /// Outer block index → its offset in the patch.
     blocks: HashMap<u64, u64>,
     len: u64,
+}
+
+/// The patched package, as bytes: FIH at 0, the outer image at `pfs_offset`, CNT at `cnt_offset`.
+pub(crate) struct View {
+    pkg: Pkg,
+    map: ViewMap,
     pos: u64,
+}
+
+/// Positional (`Send + Sync`) view of a patched package.
+pub(crate) struct ViewAt {
+    pkg: PkgAt,
+    map: ViewMap,
 }
 
 pub(crate) fn is_lih(head: &[u8]) -> bool {
@@ -71,9 +82,9 @@ pub(crate) fn container_at(pkg: &mut Pkg) -> Result<u64> {
     Ok(off)
 }
 
-impl View {
-    pub fn open(file: Box<dyn ReadSeek>, len: u64) -> Result<(Self, Facts)> {
-        let mut pkg = Pkg::new(file, len);
+impl ViewMap {
+    pub fn open(pkg: &mut Pkg) -> Result<(Self, Facts)> {
+        let len = pkg.len;
         let mut head = vec![0u8; BLOCK as usize];
         if len < BLOCK {
             return Err(err(CORRUPT, "the patch header is truncated"));
@@ -133,7 +144,7 @@ impl View {
             ));
         }
 
-        let digests = image_digests(&mut pkg, cnt_at, cnt_size)?;
+        let digests = image_digests(pkg, cnt_at, cnt_size)?;
         if digests.1 != outer_blocks * 32 {
             return Err(err(
                 CORRUPT,
@@ -191,7 +202,6 @@ impl View {
         };
         Ok((
             Self {
-                pkg,
                 fih_at,
                 pfs_offset,
                 pfs_size,
@@ -200,7 +210,6 @@ impl View {
                 cnt_size,
                 blocks,
                 len: image_end.max(cnt_end),
-                pos: 0,
             },
             facts,
         ))
@@ -237,12 +246,54 @@ impl View {
     }
 }
 
+impl View {
+    pub fn open(file: Box<dyn ReadSeek>, len: u64) -> Result<(Self, Facts)> {
+        let mut pkg = Pkg::new(file, len);
+        let (map, facts) = ViewMap::open(&mut pkg)?;
+        Ok((Self { pkg, map, pos: 0 }, facts))
+    }
+
+    pub fn len(&self) -> u64 {
+        self.map.len
+    }
+}
+
+impl ViewAt {
+    pub fn new(pkg: PkgAt, map: ViewMap) -> Self {
+        Self { pkg, map }
+    }
+}
+
+impl ReadAt for ViewAt {
+    fn read_exact_at(&self, off: u64, buf: &mut [u8]) -> io::Result<()> {
+        let mut done = 0usize;
+        while done < buf.len() {
+            let pos = off
+                .checked_add(done as u64)
+                .ok_or_else(|| io::Error::other("offset overflow"))?;
+            if pos >= self.map.len {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "failed to fill whole buffer",
+                ));
+            }
+            let (at, run) = self.map.locate(pos)?;
+            let n = ((buf.len() - done) as u64).min(run) as usize;
+            self.pkg
+                .read_at(at, &mut buf[done..done + n])
+                .map_err(|e| io::Error::other(e.to_string()))?;
+            done += n;
+        }
+        Ok(())
+    }
+}
+
 impl Read for View {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if self.pos >= self.len || buf.is_empty() {
+        if self.pos >= self.map.len || buf.is_empty() {
             return Ok(0);
         }
-        let (at, run) = self.locate(self.pos)?;
+        let (at, run) = self.map.locate(self.pos)?;
         let n = (buf.len() as u64).min(run) as usize;
         self.pkg
             .read_at(at, &mut buf[..n])
@@ -256,7 +307,7 @@ impl Seek for View {
     fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
         let pos = match to {
             SeekFrom::Start(p) => Some(p),
-            SeekFrom::End(d) => self.len.checked_add_signed(d),
+            SeekFrom::End(d) => self.map.len.checked_add_signed(d),
             SeekFrom::Current(d) => self.pos.checked_add_signed(d),
         };
         self.pos = pos.ok_or_else(|| io::Error::other("seek out of range"))?;

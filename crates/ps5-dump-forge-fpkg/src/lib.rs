@@ -14,6 +14,7 @@ mod tree;
 
 use std::collections::HashSet;
 use std::path::Path;
+use std::sync::Arc;
 
 use ps5upload_fpkg::cnt::ids;
 use ps5upload_fpkg::cnt_write::{PRESENTATION, PROTECTED};
@@ -25,8 +26,8 @@ use ps5upload_fpkg::source::{SourceFile, SourceTree};
 use ps5upload_fpkg::xts::Xts;
 use ps5upload_fpkg::{BLOCK, Error, ReadSeek, Result, naps};
 
-use crate::mount::Layout;
-use crate::pfs::{Outer, OuterFile, Pkg};
+use crate::mount::{Layout, SharedLayout};
+use crate::pfs::{CursorAt, Outer, OuterFile, Pkg, PkgAt, ReadAt, SharedOuter};
 use crate::tree::InnerFile;
 
 pub const NOT_PS5: &str = "not a PS5 package";
@@ -200,6 +201,17 @@ impl FpkgSource {
             pkg = Pkg::new(Box::new(view), len);
             patch_facts = Some(facts);
         }
+        Self::open_pkg(pkg, patch, patch_facts, label, passcode)
+    }
+
+    fn open_pkg(
+        mut pkg: Pkg,
+        patch: bool,
+        patch_facts: Option<lih::Facts>,
+        label: String,
+        passcode: &str,
+    ) -> Result<Self> {
+        let len = pkg.len;
         let h = pfs::header(&mut pkg)?;
         let cnt = pfs::container(&mut pkg, h.cnt_offset)?;
         let digests = cnt
@@ -463,6 +475,209 @@ impl FpkgSource {
     /// Paths image and container disagree on; the image's copy is served.
     pub fn conflicts(&self) -> &[String] {
         &self.conflicts
+    }
+
+    fn index(&self, path: &str) -> Result<usize> {
+        self.files
+            .binary_search_by(|f| f.path.as_str().cmp(path))
+            .map_err(|_| Error::Format(format!("{path} is not in {}", self.label)))
+    }
+}
+
+/// One Kraken block covering a queried file offset, for callers that cache decoded blocks
+/// externally.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KrakenBlock {
+    /// Global index into the package's Kraken block table (for [`SharedFpkg::decode_block`]).
+    pub index: usize,
+    /// Logical (mount) byte range `start..end` covered by this block.
+    pub logical: std::ops::Range<u64>,
+    /// Byte offset within the decoded block corresponding to the queried file offset.
+    pub within: usize,
+}
+
+struct SharedReader {
+    outer: SharedOuter,
+    image: OuterFile,
+    layout: SharedLayout,
+}
+
+impl SharedReader {
+    fn mount(&self, off: u64, buf: &mut [u8]) -> Result<()> {
+        match &self.layout {
+            SharedLayout::Kraken(k) => k.read_at(&self.outer, &self.image, off, buf),
+            SharedLayout::Flat => self.outer.read_file(&self.image, off, buf),
+        }
+    }
+}
+
+/// A concurrent (`Send + Sync`) package reader. The index is built once on open and shared
+/// read-only across threads; reads use positional I/O with no shared cursor and no lock.
+pub struct SharedFpkg {
+    files: Vec<SourceFile>,
+    /// Parallel to `files`.
+    places: Vec<Where>,
+    held: Vec<Vec<u8>>,
+    empty_dirs: Vec<String>,
+    conflicts: Vec<String>,
+    details: Vec<String>,
+    label: String,
+    content_id: String,
+    reader: SharedReader,
+    patch: bool,
+}
+
+impl SharedFpkg {
+    /// Open `path` with `passcode` (the debug default when `None`).
+    pub fn open(path: &Path, passcode: Option<&str>) -> Result<Self> {
+        let file = std::fs::File::open(path)?;
+        let len = file.metadata()?.len();
+        Self::from_read_at(Arc::new(file), len, path.display().to_string(), passcode)
+    }
+
+    /// Open a package already in memory.
+    pub fn from_bytes(
+        bytes: Vec<u8>,
+        label: impl Into<String>,
+        passcode: Option<&str>,
+    ) -> Result<Self> {
+        let len = bytes.len() as u64;
+        Self::from_read_at(Arc::new(bytes), len, label.into(), passcode)
+    }
+
+    fn from_read_at(
+        backing: Arc<dyn ReadAt>,
+        len: u64,
+        label: String,
+        passcode: Option<&str>,
+    ) -> Result<Self> {
+        let passcode = passcode.unwrap_or(DEFAULT_PASSCODE);
+        let mut pkg_at = PkgAt::new(backing, len);
+        let mut magic = [0u8; 4];
+        let patch = if len >= 4 {
+            pkg_at.read_at(0, &mut magic)?;
+            lih::is_lih(&magic)
+        } else {
+            false
+        };
+        let mut patch_facts = None;
+        if patch {
+            let mut open_pkg = Pkg::new(Box::new(CursorAt::new(pkg_at.clone())), len);
+            let (map, facts) = lih::ViewMap::open(&mut open_pkg)?;
+            let view_len = map.len();
+            let view = Arc::new(lih::ViewAt::new(pkg_at, map));
+            pkg_at = PkgAt::new(view, view_len);
+            patch_facts = Some(facts);
+        }
+        let open_pkg = Pkg::new(Box::new(CursorAt::new(pkg_at.clone())), pkg_at.len);
+        let source = FpkgSource::open_pkg(open_pkg, patch, patch_facts, label, passcode)?;
+        let reader = SharedReader {
+            outer: SharedOuter::from_outer(source.reader.outer, pkg_at),
+            image: source.reader.image,
+            layout: source.reader.layout.into_shared(),
+        };
+        Ok(Self {
+            files: source.files,
+            places: source.places,
+            held: source.held,
+            empty_dirs: source.empty_dirs,
+            conflicts: source.conflicts,
+            details: source.details,
+            label: source.label,
+            content_id: source.content_id,
+            reader,
+            patch: source.patch,
+        })
+    }
+
+    pub fn files(&self) -> &[SourceFile] {
+        &self.files
+    }
+
+    pub fn empty_dirs(&self) -> &[String] {
+        &self.empty_dirs
+    }
+
+    /// A patch package (`\x7FLIH`): only the files it carries whole are listed.
+    pub fn is_patch(&self) -> bool {
+        self.patch
+    }
+
+    /// Format facts for `inspect`, one per line.
+    pub fn details(&self) -> Vec<String> {
+        self.details.clone()
+    }
+
+    /// Paths image and container disagree on; the image's copy is served.
+    pub fn conflicts(&self) -> &[String] {
+        &self.conflicts
+    }
+
+    pub fn describe(&self) -> String {
+        format!("fpkg {} ({})", self.label, self.content_id)
+    }
+
+    /// Read bytes of `path` starting at `offset` into `buf`, returning how many bytes were read
+    /// (`0` at or past EOF). Safe to call concurrently from many threads.
+    pub fn read_at(&self, path: &str, offset: u64, buf: &mut [u8]) -> Result<usize> {
+        let i = self.index(path)?;
+        let size = self.files[i].size;
+        if offset >= size || buf.is_empty() {
+            return Ok(0);
+        }
+        let n = (size - offset).min(buf.len() as u64) as usize;
+        match self.places[i] {
+            Where::Inner(at) => self.reader.mount(at + offset, &mut buf[..n])?,
+            Where::Container(at) => self.reader.outer.pkg.read_at(at + offset, &mut buf[..n])?,
+            Where::Held(h) => {
+                let from = offset as usize;
+                buf[..n].copy_from_slice(&self.held[h][from..from + n]);
+            }
+        }
+        Ok(n)
+    }
+
+    /// Which Kraken block holds `offset` in `path`, or `None` at/past EOF or when the file is not
+    /// backed by Kraken blocks (flat image, container entry, held protected entry).
+    pub fn block_at(&self, path: &str, offset: u64) -> Result<Option<KrakenBlock>> {
+        let i = self.index(path)?;
+        let size = self.files[i].size;
+        if offset >= size {
+            return Ok(None);
+        }
+        let Where::Inner(at) = self.places[i] else {
+            return Ok(None);
+        };
+        let SharedLayout::Kraken(k) = &self.reader.layout else {
+            return Ok(None);
+        };
+        let mount_off = at + offset;
+        Ok(k.block_at(mount_off).map(|(index, logical)| KrakenBlock {
+            index,
+            within: (mount_off - logical.start) as usize,
+            logical,
+        }))
+    }
+
+    /// Number of Kraken blocks in the package (`0` for a flat image).
+    pub fn block_count(&self) -> usize {
+        match &self.reader.layout {
+            SharedLayout::Kraken(k) => k.block_count(),
+            SharedLayout::Flat => 0,
+        }
+    }
+
+    /// Decode Kraken block `index` in full. Safe to call concurrently from many threads.
+    pub fn decode_block(&self, index: usize) -> Result<Vec<u8>> {
+        match &self.reader.layout {
+            SharedLayout::Kraken(k) => {
+                k.decode_block(&self.reader.outer, &self.reader.image, index)
+            }
+            SharedLayout::Flat => Err(err(
+                CORRUPT,
+                "decode_block called on a flat image with no Kraken blocks",
+            )),
+        }
     }
 
     fn index(&self, path: &str) -> Result<usize> {

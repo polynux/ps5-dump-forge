@@ -2,10 +2,12 @@
 //! **Kraken** (the mount tiled by blocks of at most 256 KiB, each stored compressed or raw) or
 //! **Flat** (`kraken: false`: files raw at 64 KiB boundaries, the metadata verbatim at its base).
 
+use std::cell::RefCell;
+
 use ps5upload_fpkg::kraken_image::{self, DescribedBlock};
 use ps5upload_fpkg::{Result, naps};
 
-use crate::pfs::{Outer, OuterFile, le64};
+use crate::pfs::{Outer, OuterFile, SharedOuter, le64};
 use crate::{CORRUPT, UNSUPPORTED_CODEC, err};
 
 /// The metadata walk alternates between an inode table block and a directory block.
@@ -16,8 +18,12 @@ const DECODED_CACHE: usize = 4;
 // ponytail: ~5.4 M ublocks when files are few (~1.4 TB of mount at 256 KiB blocks, each block
 // counted once as a ublock and once as a record; ~0.9 TB for a 128 KiB build, two records per
 // ublock), fewer with many small files
-pub(crate) const MAX_OPEN: u64 = 1 << 30;
+pub(crate) const MAX_OPEN: u64 = 384 << 20;
 const COMP_KRAKEN: u64 = 2;
+
+thread_local! {
+    static KRAKEN_SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+}
 
 /// A 100 GB mount is ~400 K of them.
 struct KBlock {
@@ -33,9 +39,14 @@ struct KBlock {
     shuffle: u8,
 }
 
-pub(crate) struct Kraken {
+/// Read-only Kraken block table, shareable across threads.
+pub(crate) struct KrakenIndex {
     blocks: Vec<KBlock>,
     mount_size: u64,
+}
+
+pub(crate) struct Kraken {
+    index: KrakenIndex,
     cache: Vec<(usize, Vec<u8>)>,
     next: usize,
     scratch: Vec<u8>,
@@ -44,6 +55,20 @@ pub(crate) struct Kraken {
 pub(crate) enum Layout {
     Kraken(Kraken),
     Flat(naps::Layout),
+}
+
+pub(crate) enum SharedLayout {
+    Kraken(KrakenIndex),
+    Flat,
+}
+
+impl Layout {
+    pub fn into_shared(self) -> SharedLayout {
+        match self {
+            Self::Kraken(k) => SharedLayout::Kraken(k.index),
+            Self::Flat(_) => SharedLayout::Flat,
+        }
+    }
 }
 
 impl Layout {
@@ -211,45 +236,7 @@ fn kblock(b: &DescribedBlock, end: u64, image_size: u64) -> Result<KBlock> {
     })
 }
 
-impl Kraken {
-    fn new(blob: Vec<u8>, image_size: u64) -> Result<Self> {
-        let walk_err = |e| {
-            err(
-                CORRUPT,
-                format!("the Kraken layout descriptor does not walk: {e}"),
-            )
-        };
-        // A counting walk first: a growing Vec holds up to three times the list while it moves.
-        let mut count = 0usize;
-        kraken_image::describe_each(&blob, |_| {
-            count += 1;
-            Ok(())
-        })
-        .map_err(walk_err)?;
-        let mut blocks = Vec::with_capacity(count);
-        let (mut end, mut bad) = (0u64, None);
-        let walked = kraken_image::describe_each(&blob, |b| {
-            let block = kblock(&b, end, image_size).map_err(|e| {
-                bad = Some(e);
-                ps5upload_fpkg::Error::Format(String::new())
-            })?;
-            end += b.len;
-            blocks.push(block);
-            Ok(())
-        });
-        if let Err(e) = walked {
-            return Err(bad.unwrap_or_else(|| walk_err(e)));
-        }
-        drop(blob);
-        Ok(Self {
-            blocks,
-            mount_size: end,
-            cache: Vec::with_capacity(DECODED_CACHE),
-            next: 0,
-            scratch: Vec::new(),
-        })
-    }
-
+impl KrakenIndex {
     pub fn mount_size(&self) -> u64 {
         self.mount_size
     }
@@ -277,9 +264,49 @@ impl Kraken {
             .count()
     }
 
-    pub fn read(
-        &mut self,
-        outer: &mut Outer,
+    /// Global block index and logical mount range covering `mount_off`, if in bounds.
+    pub fn block_at(&self, mount_off: u64) -> Option<(usize, std::ops::Range<u64>)> {
+        if mount_off >= self.mount_size {
+            return None;
+        }
+        let i = self
+            .blocks
+            .partition_point(|b| b.logical + u64::from(b.len) <= mount_off);
+        let b = self.blocks.get(i)?;
+        Some((i, b.logical..b.logical + u64::from(b.len)))
+    }
+
+    /// Decode block `index` using thread-local scratch for its stored bytes.
+    pub fn decode_block(
+        &self,
+        outer: &SharedOuter,
+        image: &OuterFile,
+        index: usize,
+    ) -> Result<Vec<u8>> {
+        let Some(b) = self.blocks.get(index) else {
+            return Err(err(
+                CORRUPT,
+                format!(
+                    "Kraken block {index} is past the layout's {} blocks",
+                    self.blocks.len()
+                ),
+            ));
+        };
+        if b.stored_len == 0 {
+            return self.decode(index, &[]);
+        }
+        KRAKEN_SCRATCH.with(|cell| {
+            let mut scratch = cell.borrow_mut();
+            scratch.resize(b.stored_len as usize, 0);
+            outer.read_file(image, b.stored_at, &mut scratch)?;
+            self.decode(index, &scratch)
+        })
+    }
+
+    /// Read `buf.len()` bytes starting at mount offset `off` concurrently.
+    pub fn read_at(
+        &self,
+        outer: &SharedOuter,
         image: &OuterFile,
         off: u64,
         buf: &mut [u8],
@@ -297,105 +324,24 @@ impl Kraken {
                 ),
             ));
         }
+        if buf.is_empty() {
+            return Ok(());
+        }
         let mut i = self
             .blocks
             .partition_point(|b| b.logical + u64::from(b.len) <= off);
-        let end = off + buf.len() as u64;
-        let last = self.blocks.partition_point(|b| b.logical < end);
-        // Batched only when stored bytes don't exceed decoded ones (true of every real block):
-        // a forged descriptor claiming more goes one block at a time.
-        let span = &self.blocks[i..last];
-        let stored: u64 = span.iter().map(|b| u64::from(b.stored_len)).sum();
-        let logical: u64 = span.iter().map(|b| u64::from(b.len)).sum();
-        if last - i > 2 && stored <= logical {
-            let mut done = 0usize;
-            if let Some((_, data)) = self.cache.iter().find(|(k, _)| *k == i) {
-                let within = (off - self.blocks[i].logical) as usize;
-                done = data.len() - within;
-                buf[..done].copy_from_slice(&data[within..]);
-                i += 1;
-            }
-            let at = off + done as u64;
-            return self.read_many(outer, image, i..last, at, &mut buf[done..]);
-        }
         let mut done = 0usize;
         while done < buf.len() {
             let at = off + done as u64;
-            // The blocks tile the mount (checked in `new`).
-            let (logical, len) = (self.blocks[i].logical, self.blocks[i].len as usize);
-            let within = (at - logical) as usize;
-            let n = (len - within).min(buf.len() - done);
-            let data = self.decoded(i, outer, image)?;
+            let b = &self.blocks[i];
+            let within = (at - b.logical) as usize;
+            let n = (b.len as usize - within).min(buf.len() - done);
+            let data = self.decode_block(outer, image, i)?;
             buf[done..done + n].copy_from_slice(&data[within..within + n]);
             done += n;
             i += 1;
         }
         Ok(())
-    }
-
-    /// [`Kraken::read`] over blocks `range`, read in back-to-back runs and decoded on every core.
-    fn read_many(
-        &mut self,
-        outer: &mut Outer,
-        image: &OuterFile,
-        range: std::ops::Range<usize>,
-        off: u64,
-        buf: &mut [u8],
-    ) -> Result<()> {
-        let blocks = &self.blocks[range.clone()];
-        // (run, offset in it) per block; a sparse block stores nothing and joins any run.
-        let mut runs: Vec<Vec<u8>> = Vec::new();
-        let mut at = Vec::with_capacity(blocks.len());
-        let mut k = 0;
-        while k < blocks.len() {
-            let start = blocks[k].stored_at;
-            let mut stored = start;
-            let mut j = k;
-            while j < blocks.len() && (blocks[j].stored_len == 0 || blocks[j].stored_at == stored) {
-                let len = u64::from(blocks[j].stored_len);
-                at.push((runs.len(), if len == 0 { 0 } else { stored - start }));
-                stored += len;
-                j += 1;
-            }
-            let mut run = vec![0u8; (stored - start) as usize];
-            image.read(outer, start, &mut run)?;
-            runs.push(run);
-            k = j;
-        }
-        let work: Vec<_> = range
-            .clone()
-            .zip(&at)
-            .map(|(i, &(run, from))| {
-                let len = self.blocks[i].stored_len as usize;
-                (i, &runs[run][from as usize..from as usize + len])
-            })
-            .collect();
-        let mut decoded = crate::par_map(work, |(i, stored)| self.decode(i, stored))
-            .into_iter()
-            .collect::<Result<Vec<_>>>()?;
-        let mut done = 0usize;
-        for (i, data) in range.clone().zip(&decoded) {
-            let within = (off + done as u64 - self.blocks[i].logical) as usize;
-            let n = (data.len() - within).min(buf.len() - done);
-            buf[done..done + n].copy_from_slice(&data[within..within + n]);
-            done += n;
-        }
-        let tail = decoded.pop().unwrap_or_default();
-        self.remember(range.end - 1, tail);
-        Ok(())
-    }
-
-    fn decoded(&mut self, i: usize, outer: &mut Outer, image: &OuterFile) -> Result<&[u8]> {
-        if let Some(pos) = self.cache.iter().position(|(k, _)| *k == i) {
-            return Ok(&self.cache[pos].1);
-        }
-        let b = &self.blocks[i];
-        let mut scratch = std::mem::take(&mut self.scratch);
-        scratch.resize(b.stored_len as usize, 0);
-        image.read(outer, b.stored_at, &mut scratch)?;
-        let data = self.decode(i, &scratch);
-        self.scratch = scratch;
-        Ok(self.remember(i, data?))
     }
 
     fn decode(&self, i: usize, stored: &[u8]) -> Result<Vec<u8>> {
@@ -434,6 +380,191 @@ impl Kraken {
         }
         Ok(data)
     }
+}
+
+impl Kraken {
+    fn new(blob: Vec<u8>, image_size: u64) -> Result<Self> {
+        let walk_err = |e| {
+            err(
+                CORRUPT,
+                format!("the Kraken layout descriptor does not walk: {e}"),
+            )
+        };
+        // A counting walk first: a growing Vec holds up to three times the list while it moves.
+        let mut count = 0usize;
+        kraken_image::describe_each(&blob, |_| {
+            count += 1;
+            Ok(())
+        })
+        .map_err(walk_err)?;
+        let mut blocks = Vec::with_capacity(count);
+        let (mut end, mut bad) = (0u64, None);
+        let walked = kraken_image::describe_each(&blob, |b| {
+            let block = kblock(&b, end, image_size).map_err(|e| {
+                bad = Some(e);
+                ps5upload_fpkg::Error::Format(String::new())
+            })?;
+            end += b.len;
+            blocks.push(block);
+            Ok(())
+        });
+        if let Err(e) = walked {
+            return Err(bad.unwrap_or_else(|| walk_err(e)));
+        }
+        drop(blob);
+        Ok(Self {
+            index: KrakenIndex {
+                blocks,
+                mount_size: end,
+            },
+            cache: Vec::with_capacity(DECODED_CACHE),
+            next: 0,
+            scratch: Vec::new(),
+        })
+    }
+
+    pub fn mount_size(&self) -> u64 {
+        self.index.mount_size()
+    }
+
+    pub fn block_count(&self) -> usize {
+        self.index.block_count()
+    }
+
+    /// The stored byte ranges behind mount bytes `off..off + len`.
+    pub fn stored(&self, off: u64, len: u64) -> impl Iterator<Item = std::ops::Range<u64>> + '_ {
+        self.index.stored(off, len)
+    }
+
+    /// Blocks stored whole and raw.
+    pub fn raw_blocks(&self) -> usize {
+        self.index.raw_blocks()
+    }
+
+    pub fn read(
+        &mut self,
+        outer: &mut Outer,
+        image: &OuterFile,
+        off: u64,
+        buf: &mut [u8],
+    ) -> Result<()> {
+        if off
+            .checked_add(buf.len() as u64)
+            .is_none_or(|end| end > self.index.mount_size)
+        {
+            return Err(err(
+                CORRUPT,
+                format!(
+                    "a read of {} bytes at {off:#x} runs past the mount's {:#x}",
+                    buf.len(),
+                    self.index.mount_size
+                ),
+            ));
+        }
+        let mut i = self
+            .index
+            .blocks
+            .partition_point(|b| b.logical + u64::from(b.len) <= off);
+        let end = off + buf.len() as u64;
+        let last = self.index.blocks.partition_point(|b| b.logical < end);
+        // Batched only when stored bytes don't exceed decoded ones (true of every real block):
+        // a forged descriptor claiming more goes one block at a time.
+        let span = &self.index.blocks[i..last];
+        let stored: u64 = span.iter().map(|b| u64::from(b.stored_len)).sum();
+        let logical: u64 = span.iter().map(|b| u64::from(b.len)).sum();
+        if last - i > 2 && stored <= logical {
+            let mut done = 0usize;
+            if let Some((_, data)) = self.cache.iter().find(|(k, _)| *k == i) {
+                let within = (off - self.index.blocks[i].logical) as usize;
+                done = data.len() - within;
+                buf[..done].copy_from_slice(&data[within..]);
+                i += 1;
+            }
+            let at = off + done as u64;
+            return self.read_many(outer, image, i..last, at, &mut buf[done..]);
+        }
+        let mut done = 0usize;
+        while done < buf.len() {
+            let at = off + done as u64;
+            // The blocks tile the mount (checked in `new`).
+            let (logical, len) = (
+                self.index.blocks[i].logical,
+                self.index.blocks[i].len as usize,
+            );
+            let within = (at - logical) as usize;
+            let n = (len - within).min(buf.len() - done);
+            let data = self.decoded(i, outer, image)?;
+            buf[done..done + n].copy_from_slice(&data[within..within + n]);
+            done += n;
+            i += 1;
+        }
+        Ok(())
+    }
+
+    /// [`Kraken::read`] over blocks `range`, read in back-to-back runs and decoded on every core.
+    fn read_many(
+        &mut self,
+        outer: &mut Outer,
+        image: &OuterFile,
+        range: std::ops::Range<usize>,
+        off: u64,
+        buf: &mut [u8],
+    ) -> Result<()> {
+        let blocks = &self.index.blocks[range.clone()];
+        // (run, offset in it) per block; a sparse block stores nothing and joins any run.
+        let mut runs: Vec<Vec<u8>> = Vec::new();
+        let mut at = Vec::with_capacity(blocks.len());
+        let mut k = 0;
+        while k < blocks.len() {
+            let start = blocks[k].stored_at;
+            let mut stored = start;
+            let mut j = k;
+            while j < blocks.len() && (blocks[j].stored_len == 0 || blocks[j].stored_at == stored) {
+                let len = u64::from(blocks[j].stored_len);
+                at.push((runs.len(), if len == 0 { 0 } else { stored - start }));
+                stored += len;
+                j += 1;
+            }
+            let mut run = vec![0u8; (stored - start) as usize];
+            image.read(outer, start, &mut run)?;
+            runs.push(run);
+            k = j;
+        }
+        let work: Vec<_> = range
+            .clone()
+            .zip(&at)
+            .map(|(i, &(run, from))| {
+                let len = self.index.blocks[i].stored_len as usize;
+                (i, &runs[run][from as usize..from as usize + len])
+            })
+            .collect();
+        let mut decoded = crate::par_map(work, |(i, stored)| self.index.decode(i, stored))
+            .into_iter()
+            .collect::<Result<Vec<_>>>()?;
+        let mut done = 0usize;
+        for (i, data) in range.clone().zip(&decoded) {
+            let within = (off + done as u64 - self.index.blocks[i].logical) as usize;
+            let n = (data.len() - within).min(buf.len() - done);
+            buf[done..done + n].copy_from_slice(&data[within..within + n]);
+            done += n;
+        }
+        let tail = decoded.pop().unwrap_or_default();
+        self.remember(range.end - 1, tail);
+        Ok(())
+    }
+
+    fn decoded(&mut self, i: usize, outer: &mut Outer, image: &OuterFile) -> Result<&[u8]> {
+        if let Some(pos) = self.cache.iter().position(|(k, _)| *k == i) {
+            return Ok(&self.cache[pos].1);
+        }
+        let b = &self.index.blocks[i];
+        let mut scratch = std::mem::take(&mut self.scratch);
+        scratch.resize(b.stored_len as usize, 0);
+        image.read(outer, b.stored_at, &mut scratch)?;
+        let data = self.index.decode(i, &scratch);
+        self.scratch = scratch;
+        Ok(self.remember(i, data?))
+    }
 
     fn remember(&mut self, i: usize, data: Vec<u8>) -> &[u8] {
         let slot = if self.cache.len() < DECODED_CACHE {
@@ -469,6 +600,9 @@ mod tests {
         // A 1 TiB mount of few files at 256 KiB blocks, its descriptor taken large: ~353 MB.
         let tib = open_cost(true, 85 << 20, header(100, 4 << 20), records(4_200_000));
         assert!(tib <= MAX_OPEN, "{tib}");
+        // A 202 GB package (~558 GiB mount, 50.4 MB descriptor, 2.21 M ublocks, 2.36 M records): ~188 MiB.
+        let large = open_cost(true, 50_380_176, header(189, 2_214_710), records(2_362_470));
+        assert!(large <= MAX_OPEN, "{large}");
         // The most the fields allow: millions of records more than the ublocks need.
         assert!(open_cost(true, 64 << 20, header(1_000, 4_200_000), records(0xFF_FFFF)) > MAX_OPEN);
         assert!(open_cost(true, 1 << 20, header(1 << 24, 0xFF_FFFF), 0) > MAX_OPEN);
