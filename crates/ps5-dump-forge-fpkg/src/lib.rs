@@ -513,6 +513,11 @@ impl SharedReader {
 
 /// A concurrent (`Send + Sync`) package reader. The index is built once on open and shared
 /// read-only across threads; reads use positional I/O with no shared cursor and no lock.
+///
+/// A plaintext outer block is checked against `imagedigs` the first time it is read and trusted
+/// afterwards, so the package file must not change while the reader is open. Two threads that
+/// read the same unchecked block at once may both check it. Native-encrypted blocks are checked
+/// on every read.
 pub struct SharedFpkg {
     files: Vec<SourceFile>,
     /// Parallel to `files`.
@@ -619,6 +624,10 @@ impl SharedFpkg {
 
     /// Read bytes of `path` starting at `offset` into `buf`, returning how many bytes were read
     /// (`0` at or past EOF). Safe to call concurrently from many threads.
+    ///
+    /// Each call decodes every Kraken block it touches and keeps nothing: a caller that reads
+    /// small pieces should cache whole blocks itself with [`SharedFpkg::block_at`] and
+    /// [`SharedFpkg::decode_block`].
     pub fn read_at(&self, path: &str, offset: u64, buf: &mut [u8]) -> Result<usize> {
         let i = self.index(path)?;
         let size = self.files[i].size;
@@ -631,7 +640,10 @@ impl SharedFpkg {
             Where::Container(at) => self.reader.outer.pkg.read_at(at + offset, &mut buf[..n])?,
             Where::Held(h) => {
                 let from = offset as usize;
-                buf[..n].copy_from_slice(&self.held[h][from..from + n]);
+                let held = self.held[h].get(from..from + n).ok_or_else(|| {
+                    err(CORRUPT, format!("{path} is shorter than its listed size"))
+                })?;
+                buf[..n].copy_from_slice(held);
             }
         }
         Ok(n)

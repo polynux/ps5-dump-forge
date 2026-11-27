@@ -69,9 +69,7 @@ impl Layout {
             Self::Flat(_) => SharedLayout::Flat,
         }
     }
-}
 
-impl Layout {
     pub fn parse(blob: Vec<u8>, image_size: u64) -> Result<Self> {
         if blob.len() < 16 {
             return Err(err(

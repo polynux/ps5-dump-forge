@@ -35,6 +35,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
             "--list" => list = true,
+            "-h" | "--help" => {
+                println!(
+                    "usage: hash_files [--threads N] [--list] [--bench FILE] <pkg> [file ...]"
+                );
+                return Ok(());
+            }
+            flag if flag.starts_with("--") => return Err(format!("unknown option {flag}").into()),
             "--bench" => bench = Some(args.next().ok_or("--bench requires a file path")?),
             _ if pkg_path.is_none() => pkg_path = Some(PathBuf::from(arg)),
             _ => files.push(arg),
@@ -107,7 +114,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!(
             "bench {path}: {size} bytes in {:.3} s ({:.1} MiB/s, {threads} thread(s), tag={checksum:#x}) | {}",
             secs,
-            mib / secs,
+            if secs > 0.0 { mib / secs } else { 0.0 },
             rss_summary()
         );
         return Ok(());
